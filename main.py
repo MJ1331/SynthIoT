@@ -97,6 +97,7 @@ app = FastAPI(
     description="Protected API using Firebase ID tokens and storing projects in Firestore.",
 )
 
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
