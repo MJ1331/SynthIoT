@@ -15,6 +15,8 @@ SERVICE_ACCOUNT_KEY_PATH = "firebase_service_account.json"  # <-- path to your s
 ALLOWED_ORIGINS = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "http://localhost:3000",
+    # add other allowed origins if needed
 ]
 
 # --- FIREBASE ADMIN INITIALIZATION (Firestore) ---
@@ -24,11 +26,9 @@ def initialize_firebase_admin():
     Safe to call multiple times; only initializes once.
     """
     try:
-        # If already initialized, get_app() will succeed and we return
         firebase_admin.get_app()
         return
     except ValueError:
-        # Not initialized yet — continue to initialize
         pass
     except Exception as e:
         raise RuntimeError(f"FATAL ERROR during Firebase check: {e}")
@@ -36,7 +36,6 @@ def initialize_firebase_admin():
     try:
         cred = credentials.Certificate(SERVICE_ACCOUNT_KEY_PATH)
         firebase_admin.initialize_app(cred)
-        # instantiate firestore client to ensure Firestore is ready
         firestore.client()
         print("--- Firebase Admin SDK (Auth + Firestore) initialized successfully ---")
     except FileNotFoundError:
@@ -93,10 +92,9 @@ async def get_current_user(
 # --- FastAPI app + CORS ---
 app = FastAPI(
     title="Synthetic Project API (Firebase Firestore)",
-    version="1.3.0",
+    version="1.3.1",
     description="Protected API using Firebase ID tokens and storing projects in Firestore.",
 )
-
 
 app.add_middleware(
     CORSMiddleware,
@@ -118,51 +116,68 @@ class ProjectResponse(BaseModel):
     description: Optional[str] = None
     created_at: str
 
-# --- Firestore helpers ---
+# --- Firestore helpers (robust: avoid composite-index queries) ---
 def _firestore_client():
     initialize_firebase_admin()
     return firestore.client()
 
-def _projects_collection_for_user(uid: str):
+def _projects_top_collection():
     """
-    Returns a reference to the subcollection: users/{uid}/projects
+    Returns a reference to the top-level collection 'project_details'.
     """
     client = _firestore_client()
-    return client.collection("users").document(uid).collection("projects")
+    return client.collection("project_details")
 
 def list_projects_for_user(uid: str) -> List[Dict[str, Any]]:
     """
-    Query Firestore for all projects under users/{uid}/projects, ordered by created_at desc.
+    Query 'project_details' for documents where owner_uid == uid.
+    Avoid using order_by in the Firestore query to prevent composite-index requirement.
+    Sort results in Python by created_at (descending).
     """
-    coll_ref = _projects_collection_for_user(uid)
-    # order by created_at descending
-    docs = coll_ref.order_by("created_at", direction=firestore.Query.DESCENDING).stream()
-    projects = []
+    coll_ref = _projects_top_collection()
+    try:
+        docs = coll_ref.where("owner_uid", "==", uid).stream()
+    except Exception as e:
+        # Propagate the exception after logging so endpoint returns 500 and logs the problem
+        print(f"[Firestore] Error querying project_details for uid={uid}: {e}")
+        raise
+
+    projects: List[Dict[str, Any]] = []
     for d in docs:
         data = d.to_dict() or {}
         projects.append({
             "id": d.id,
-            "owner_uid": uid,
+            "owner_uid": data.get("owner_uid", ""),
             "name": data.get("name", ""),
             "description": data.get("description", ""),
             "created_at": data.get("created_at", ""),
         })
+
+    # safe sort: missing created_at treated as empty string (oldest)
+    def _created_key(p):
+        return p.get("created_at") or ""
+
+    projects.sort(key=_created_key, reverse=True)
     return projects
 
 def create_project_for_user(uid: str, name: str, description: Optional[str]) -> Dict[str, Any]:
     """
-    Create a document in users/{uid}/projects/{project_id} with provided fields.
-    Uses a generated UUID as document ID.
+    Creates a new document under 'project_details/{project_id}' with an owner_uid field.
     """
-    coll_ref = _projects_collection_for_user(uid)
+    coll_ref = _projects_top_collection()
     proj_id = str(uuid.uuid4())
     created_at = datetime.utcnow().isoformat() + "Z"
     doc_ref = coll_ref.document(proj_id)
-    doc_ref.set({
-        "name": name,
-        "description": description or "",
-        "created_at": created_at,
-    })
+    try:
+        doc_ref.set({
+            "owner_uid": uid,
+            "name": name,
+            "description": description or "",
+            "created_at": created_at,
+        })
+    except Exception as e:
+        print(f"[Firestore] Error creating project for uid={uid}, proj_id={proj_id}: {e}")
+        raise
     return {
         "id": proj_id,
         "owner_uid": uid,
@@ -195,13 +210,16 @@ async def list_projects(
     Returns list of projects for the authenticated user from Firestore.
     """
     uid = user_claims.get("uid")
+    print(f"[INFO] GET /projects called by uid={uid}")
     if not uid:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid token: missing uid")
     try:
         projects = list_projects_for_user(uid)
+        print(f"[INFO] Found {len(projects)} projects for uid={uid}")
         return projects
     except Exception as e:
         print(f"Error reading projects from Firestore: {e}")
+        # return 500 so frontend knows an internal error occurred
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to read projects")
 
 @app.post("/projects", status_code=status.HTTP_201_CREATED, response_model=ProjectResponse)
@@ -210,9 +228,10 @@ async def create_project(
     user_claims: Annotated[Dict[str, Any], Depends(get_current_user)],
 ):
     """
-    Creates a new project document in Firestore under users/{uid}/projects/{project_id}.
+    Creates a new project document in Firestore under 'project_details/{project_id}'.
     """
     uid = user_claims.get("uid")
+    print(f"[INFO] POST /projects called by uid={uid} payload.name={payload.name!r}")
     if not uid:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid token: missing uid")
 
@@ -222,6 +241,7 @@ async def create_project(
 
     try:
         project = create_project_for_user(uid, name, payload.description)
+        print(f"[INFO] Created project {project['id']} for uid={uid}")
         return project
     except Exception as e:
         print(f"Error creating project in Firestore: {e}")
